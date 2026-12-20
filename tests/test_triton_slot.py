@@ -1,10 +1,11 @@
+# All excellent, personally decided tests.
 import os
 import pytest
 
 import torch
 import triton.testing
 
-from latent_topic_modeling.triton.flash import (
+from latent_topic_modeling.triton.slot import (
     slot_attention_triton,
     SlotAttentionFunction
 )
