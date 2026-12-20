@@ -7,7 +7,11 @@ authors = [
     { name = "James Haberberger", email = "haberbergerjames@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "pytest>=9.2.0",
+    "torch>=2.16.0",
+    "triton>=3.9.0",
+]
 
 [project.scripts]
 latent-topic-modeling = "latent_topic_modeling:main"

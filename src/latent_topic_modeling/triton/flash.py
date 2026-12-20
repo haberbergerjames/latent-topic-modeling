@@ -90,12 +90,18 @@ def slot_attention_forward(
             0.0,
         )
 
+        # Mask padded slots.
+        logits = tl.where(
+            s[None, :] < S,
+            logits,
+            float("-inf"),
+        )
+
+        # Softmax across slots
         maximum = tl.max(logits, axis=1)
         probs = tl.exp(logits - maximum[:, None])
 
-        probs = probs / (
-            tl.sum(probs, axis=1)[:, None] + EPS
-        )
+        probs = probs / tl.sum(probs, axis=1)[:, None]
 
         probs = tl.where(
             valid_n[:, None],
