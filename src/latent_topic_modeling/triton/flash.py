@@ -137,16 +137,12 @@ def slot_attention_forward(
     )
 
 
-
 def slot_attention_triton(
-    q, 
-    k, 
-    v, 
-    mask, 
-    eps=1e-8, 
-    block_n=32
+    q, k, v, mask,
+    eps=1e-8,
+    block_n=32,
+    num_warps=4,
 ):
-
     B, S, D = q.shape
     N = k.shape[1]
 
@@ -154,21 +150,16 @@ def slot_attention_triton(
     assert k.shape[0] == B
     assert k.shape[2] == D
 
-    output = torch.empty_like(q)
-
+    output = torch.empty(
+        (B, S, D), device=q.device, dtype=torch.float32
+    )
     denom = torch.empty(
-        (B, S),
-        device=q.device,
-        dtype=torch.float32,
+        (B, S), device=q.device, dtype=torch.float32
     )
 
-    # Get block information.
     block_s = triton.next_power_of_2(S)
     block_d = triton.next_power_of_2(D)
 
-    # Launch independent updates for each batch dimension, 
-    # which will be provided to each call. Update along batch 
-    # dimension, and update the output / denom matricies.
     slot_attention_forward[(B,)](
         q, k, v, mask,
         output, denom,
@@ -178,7 +169,95 @@ def slot_attention_triton(
         block_n,
         block_s,
         block_d,
-        num_warps=4,
+        num_warps=num_warps,
     )
 
     return output, denom
+
+
+
+class SlotAttentionFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(
+        ctx, q, k, v, mask,
+        eps=1e-8,
+        block_n=32,
+        num_warps=8,
+    ):
+        output, denom = slot_attention_triton(
+            q, k, v, mask,
+            eps=eps,
+            block_n=block_n,
+            num_warps=num_warps,
+        )
+
+        ctx.save_for_backward(q, k, v, mask, output, denom)
+        ctx.eps = eps
+
+        return output, denom
+
+    @staticmethod
+    def backward(ctx, grad_output, grad_denom):
+        q, k, v, mask, output, denom = ctx.saved_tensors
+
+        scale = q.shape[-1] ** -0.5
+
+        logits = torch.matmul(
+            k.float(),
+            q.float().transpose(-1, -2),
+        ) * scale
+
+        probs = torch.softmax(logits, dim=-1)
+        probs = probs * mask.unsqueeze(-1).to(probs.dtype)
+
+        a = denom.unsqueeze(-1) + ctx.eps
+
+        grad_output = grad_output.float()
+
+        # [B, N, S]
+        grad_probs_from_output = torch.einsum(
+            "bsd,bnsd->bns",
+            grad_output,
+            v.float().unsqueeze(2) - output.float().unsqueeze(1),
+        ) / a.transpose(1, 2)
+
+        # Gradient through the returned denominator.
+        if grad_denom is not None:
+            grad_probs_from_denom = grad_denom.unsqueeze(1)
+        else:
+            grad_probs_from_denom = 0.0
+
+        grad_probs = (
+            grad_probs_from_output + grad_probs_from_denom
+        )
+
+        grad_logits = probs * (
+            grad_probs
+            - (probs * grad_probs).sum(dim=-1, keepdim=True)
+        )
+
+        grad_q = torch.matmul(
+            grad_logits.transpose(1, 2),
+            k.float(),
+        ) * scale
+
+        grad_k = torch.matmul(
+            grad_logits,
+            q.float(),
+        ) * scale
+
+        grad_v = torch.matmul(
+            probs,
+            grad_output / a,
+        )
+
+        return (
+            grad_q.to(q.dtype),
+            grad_k.to(k.dtype),
+            grad_v.to(v.dtype),
+            None,
+            None,
+            None,
+            None,
+        )
